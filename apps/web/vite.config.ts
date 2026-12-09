@@ -38,6 +38,10 @@ react(),
       host: process.env.FIGMA_DEV_SERVER_HOST || '0.0.0.0',
       port: parseInt(process.env.PORT || '8443'),
       strictPort: true,
+      // The local API server (apps/server) holds the provider keys.
+      proxy: {
+        '/api': `http://127.0.0.1:${process.env.API_PORT || '8787'}`,
+      },
       // Tool files are separate from application source and must not trigger preview updates.
       watch: {
         ignored: ['**/.figma/**'],

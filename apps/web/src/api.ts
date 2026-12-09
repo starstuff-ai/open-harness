@@ -1,0 +1,119 @@
+import type {
+  ChatMessage,
+  ModelInfo,
+  ProviderId,
+  ReasoningEffort,
+  StreamEvent,
+  TraceChat,
+  TraceChatSummary,
+  TraceExport,
+  TraceRef,
+  TraceRun,
+} from '@openharness/core';
+
+export type { ModelInfo, ProviderId, StreamEvent, TraceChat, TraceChatSummary, TraceRun };
+
+export type ProviderStatus = { id: ProviderId; label: string; configured: boolean };
+
+async function errorFrom(res: Response): Promise<Error> {
+  const body = (await res.json().catch(() => null)) as { error?: string } | null;
+  if (body?.error) return new Error(body.error);
+  if (res.status === 502 || res.status === 504) {
+    return new Error('The OpenHarness API server is not running. Start everything with `pnpm dev` from the repo root.');
+  }
+  return new Error(`Request failed (HTTP ${res.status}).`);
+}
+
+export async function fetchProviders(): Promise<ProviderStatus[]> {
+  const res = await fetch('/api/providers');
+  if (!res.ok) throw await errorFrom(res);
+  return res.json();
+}
+
+export async function fetchModels(provider: ProviderId): Promise<ModelInfo[]> {
+  const res = await fetch(`/api/models?provider=${provider}`);
+  if (!res.ok) throw await errorFrom(res);
+  return res.json();
+}
+
+export type ChatRequest = {
+  provider: ProviderId;
+  model: string;
+  messages: ChatMessage[];
+  temperature?: number;
+  reasoningEffort?: ReasoningEffort;
+  runId?: string;
+  /** Saves the run to this chat's trace. */
+  trace?: TraceRef;
+};
+
+/** Streams a chat reply; calls `onEvent` for every StreamEvent the server sends. */
+export async function streamChat(
+  request: ChatRequest,
+  onEvent: (event: StreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(request),
+    signal,
+  });
+  if (!res.ok || !res.body) throw await errorFrom(res);
+
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += value;
+    let newline: number;
+    while ((newline = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (line) onEvent(JSON.parse(line) as StreamEvent);
+    }
+  }
+  if (buffer.trim()) onEvent(JSON.parse(buffer) as StreamEvent);
+}
+
+/** Hugging Face routing suffix: '' (router default), 'fastest', 'cheapest', or a provider name. */
+export function withHfRoute(modelId: string, route: string): string {
+  return route ? `${modelId}:${route}` : modelId;
+}
+
+// ---- Trace history ----
+
+export async function fetchChats(): Promise<TraceChatSummary[]> {
+  const res = await fetch('/api/chats');
+  if (!res.ok) throw await errorFrom(res);
+  return res.json();
+}
+
+export async function fetchChat(id: string): Promise<TraceChat> {
+  const res = await fetch(`/api/chats/${encodeURIComponent(id)}`);
+  if (!res.ok) throw await errorFrom(res);
+  return res.json();
+}
+
+export async function deleteChat(id: string): Promise<void> {
+  const res = await fetch(`/api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok && res.status !== 404) throw await errorFrom(res);
+}
+
+/** Downloads a chat's full trace as a JSON file. */
+export function downloadTrace(chat: TraceChat): void {
+  const payload: TraceExport = {
+    format: 'openharness.trace',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    chat,
+  };
+  const slug = chat.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'chat';
+  const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `openharness-trace-${slug}.json`;
+  link.click();
+  URL.revokeObjectURL(url);
+}
