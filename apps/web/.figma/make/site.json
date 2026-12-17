@@ -1,5 +1,9 @@
 {
-  "description": "Compare responses from multiple AI models side by side in a unified chat interface, helping teams evaluate and test models efficiently.",
+  "title": "OpenHarness",
+  "description": "A local-first, open-source harness for comparing, tracing, and evaluating AI models side by side.",
+  "icons": {
+    "icon": "/favicon.svg"
+  },
   "robots": {
     "index": false
   },
