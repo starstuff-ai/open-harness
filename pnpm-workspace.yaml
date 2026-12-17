@@ -3,3 +3,17 @@ packages:
   - packages/*
 minimumReleaseAgeExclude:
   - hono@5.0.0
+# What dependencies may do during install (see `pnpm permissions list`).
+# Denied entries stay silent and never run. Review again before approving.
+permissions:
+  esbuild:
+    # Denied. The postinstall (install.js) only checks that the platform binary
+    # from optionalDependencies (@esbuild/<platform>) is present, falls back to
+    # downloading it from npm if not, and hard-links it over bin/esbuild for speed.
+    # The JS API that tsx, Vite and Vitest use finds @esbuild/<platform> on its own.
+    build: false
+  ai:
+    # Denied. Not a script: the AI SDK ships an agent skill (skills/ai-sdk/SKILL.md)
+    # that pnpm would link into .claude/skills. Not needed at runtime, and we don't
+    # let dependencies add instructions for coding agents.
+    skills: false

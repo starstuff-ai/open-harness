@@ -2,6 +2,16 @@
 
 Dated record of choices that shape the codebase. Newest first.
 
+## 2026-12-16: Install-time permissions and release housekeeping
+
+- **pnpm `permissions` deny both pending requests** in `pnpm-workspace.yaml`:
+  - **`esbuild` build:** its postinstall only checks or downloads the platform binary and hard-links it for speed. tsx, Vite and Vitest find `@esbuild/<platform>` without it.
+  - **`ai` skills:** the AI SDK ships an agent skill (`skills/ai-sdk/SKILL.md`) that pnpm would link into `.claude/skills/`. We don't let dependencies add instructions for coding agents.
+  - Review any new request before approving it.
+- **Search engines stay blocked** (`robots.index: false` in `site.json`, which gives `<meta name="robots" content="noindex, nofollow">` and `dist/robots.txt` `Disallow: /`). No deployment of this app should be indexed: today it runs locally, and the next step is a private test instance behind Cloudflare Access. A public landing page would be a separate site. When Hono serves the built app, it must serve `dist/robots.txt` as a file, not fall back to `index.html`.
+- **All three packages are versioned with the release** (0.4.0).
+- **`vite.config.ts` is native-ESM safe:** it uses `import.meta.dirname` instead of `__dirname`, and imports `site.json` with `with { type: 'json' }`, ready for Vite's future `configLoader: 'native'` default.
+
 ## 2026-12-16: Sign in with OpenRouter and Hugging Face
 
 **Signing in means connecting a provider account.** The server keeps each connected key or token, encrypted, and ties it to an httpOnly session cookie. The browser never sees a key. On each request the server uses the signed-in account's key first, then the `.env` key. The `.env` keys stay as a local-development fallback ("Use keys from .env" on the sign-in page).
@@ -67,7 +77,7 @@ Dated record of choices that shape the codebase. Newest first.
 
 **Packages: the dedicated AI SDK providers.** We use `@openrouter/ai-sdk-provider` and `@ai-sdk/huggingface` on top of `ai` (AI SDK v7), rather than one `@ai-sdk/openai-compatible` client. Each provider package already parses its own reasoning format, and both accept an injected `fetch` for offline tests. `packages/core/stream.ts` maps the SDK stream to core `StreamEvent`s.
 - The Hugging Face package calls the **Responses API** (`/v1/responses`), not `/v1/chat/completions`. Test fixtures use Responses stream events.
-- pnpm is holding back an install script from `ai` until someone approves it. It isn't needed at runtime.
+- pnpm held back two install-time requests: an agent skill from `ai` and a postinstall script from `esbuild`. Neither is needed. Both are denied under `permissions` in `pnpm-workspace.yaml` (see 2026-12-16).
 
 **Hugging Face routing default: no suffix.** The router picks its default mix. `:fastest`, `:cheapest` and `:<provider>` are opt-in. The suffix stays part of the model id string. `parseHfModelId` and `formatHfModelId` split it out for the UI.
 
