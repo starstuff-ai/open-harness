@@ -1,4 +1,4 @@
-# OpenHarness
+# Parallax - Open Source Harness
 
 **Compare, rate and trace LLM responses side by side.**
 
