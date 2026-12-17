@@ -11,6 +11,7 @@ import { answerRelevancy, contextPrecision, contextRecall, faithfulness } from '
 import { bleuMetric, exactMatch, rougeMetric } from './lexical';
 import { latency, throughput } from './performance';
 import { perplexity } from './perplexity';
+import { humanRating } from './rating';
 import { bias, toxicity } from './safety';
 import { argumentCorrectness, toolCorrectness } from './tools';
 import type { EvalCase, Metric, MetricContext, MetricDefinition, MetricId, MetricResult, Requirement } from './types';
@@ -34,6 +35,7 @@ export const METRICS: readonly Metric[] = [
   bias,
   latency,
   throughput,
+  humanRating,
 ];
 
 const BY_ID = new Map<MetricId, Metric>(METRICS.map((m) => [m.id, m]));
@@ -62,6 +64,7 @@ export function caseFromRun(run: TraceRun, extras: CaseExtras = {}): EvalCase {
   return {
     question,
     answer: run.text,
+    rating: run.rating,
     ...extras,
     timing: {
       firstTokenMs: Number.isFinite(firstTokenMs) ? firstTokenMs : undefined,
@@ -79,6 +82,7 @@ const MISSING: Record<Requirement, string> = {
   expectedToolCalls: 'Needs the expected tool calls.',
   logprobs: "Needs token logprobs, which this run didn't record.",
   timing: 'The run has no recorded timings.',
+  rating: 'Not rated yet. Rate the response Bad, Fine or Good first.',
   judge: 'Needs a judge model.',
 };
 
@@ -99,6 +103,8 @@ function missingRequirement(input: EvalCase, ctx: MetricContext, requires: Requi
         return !input.logprobs?.length;
       case 'timing':
         return !input.timing;
+      case 'rating':
+        return input.rating === undefined;
       case 'judge':
         return !ctx.judge;
     }

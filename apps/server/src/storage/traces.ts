@@ -4,6 +4,8 @@ import type {
   ProviderId,
   ReasoningEffort,
   ReasoningStatus,
+  RatingSummary,
+  RunRating,
   RunStatus,
   TraceChat,
   TraceChatSummary,
@@ -13,7 +15,8 @@ import type {
 
 /** Local trace storage in SQLite (Node's built-in `node:sqlite`). Never stores keys. */
 
-const SCHEMA_VERSION = 1;
+/** 2: runs.rating and runs.rated_at. */
+const SCHEMA_VERSION = 2;
 const TITLE_LENGTH = 80;
 
 const SCHEMA = `
@@ -54,7 +57,9 @@ const SCHEMA = `
     started_at integer not null,
     first_reasoning_ms integer,
     first_text_ms integer,
-    total_ms integer
+    total_ms integer,
+    rating integer check (rating in (-1, 0, 1)),
+    rated_at integer
   );
   create index if not exists turns_chat on turns(chat_id, created_at);
   create index if not exists runs_turn on runs(turn_id, pane);
@@ -129,7 +134,16 @@ function toRun(row: Row): TraceRun {
     firstReasoningMs: num(row.first_reasoning_ms),
     firstTextMs: num(row.first_text_ms),
     totalMs: num(row.total_ms),
+    rating: num(row.rating) as RunRating | undefined,
+    ratedAt: num(row.rated_at),
   };
+}
+
+/** Adds columns that older databases don't have. `create table if not exists` leaves existing tables alone. */
+function migrate(db: DatabaseSync): void {
+  const columns = new Set((db.prepare('pragma table_info(runs)').all() as Row[]).map((c) => String(c.name)));
+  if (!columns.has('rating')) db.exec('alter table runs add column rating integer check (rating in (-1, 0, 1));');
+  if (!columns.has('rated_at')) db.exec('alter table runs add column rated_at integer;');
 }
 
 export function openTraceStore(path: string) {
@@ -137,6 +151,7 @@ export function openTraceStore(path: string) {
   db.exec('pragma foreign_keys = on;');
   if (path !== ':memory:') db.exec('pragma journal_mode = wal;');
   db.exec(SCHEMA);
+  migrate(db);
   db.exec(`pragma user_version = ${SCHEMA_VERSION};`);
 
   // Runs still "streaming" belong to a server that stopped mid-run.
@@ -248,6 +263,37 @@ export function openTraceStore(path: string) {
     getRun(id: string): TraceRun | undefined {
       const row = db.prepare('select * from runs where id = ?').get(id) as Row | undefined;
       return row ? toRun(row) : undefined;
+    },
+
+    /**
+     * Sets (or, with null, clears) the rating of a finished run. Returns the updated run,
+     * or undefined when there is no such run.
+     */
+    setRating(id: string, rating: RunRating | null, at: number): TraceRun | undefined {
+      db.prepare('update runs set rating = ?, rated_at = ? where id = ?').run(rating, rating === null ? null : at, id);
+      const row = db.prepare('select * from runs where id = ?').get(id) as Row | undefined;
+      return row ? toRun(row) : undefined;
+    },
+
+    /** Rating counts and the mean rating for each model, most-rated first. */
+    ratingSummary(): RatingSummary[] {
+      const rows = db
+        .prepare(
+          `select provider, model, count(*) as count,
+            sum(rating = -1) as bad, sum(rating = 0) as fine, sum(rating = 1) as good, avg(rating) as average
+          from runs where rating is not null
+          group by provider, model order by count desc, average desc, model`,
+        )
+        .all() as Row[];
+      return rows.map((r) => ({
+        provider: String(r.provider) as ProviderId,
+        model: String(r.model),
+        count: num(r.count) ?? 0,
+        bad: num(r.bad) ?? 0,
+        fine: num(r.fine) ?? 0,
+        good: num(r.good) ?? 0,
+        average: Math.round((num(r.average) ?? 0) * 1000) / 1000,
+      }));
     },
 
     deleteChat(id: string): boolean {

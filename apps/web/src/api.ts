@@ -2,7 +2,9 @@ import type {
   ChatMessage,
   ModelInfo,
   ProviderId,
+  RatingSummary,
   ReasoningEffort,
+  RunRating,
   StreamEvent,
   TraceChat,
   TraceChatSummary,
@@ -11,7 +13,7 @@ import type {
   TraceRun,
 } from '@openharness/core';
 
-export type { ModelInfo, ProviderId, StreamEvent, TraceChat, TraceChatSummary, TraceRun };
+export type { ModelInfo, ProviderId, RatingSummary, RunRating, StreamEvent, TraceChat, TraceChatSummary, TraceRun };
 
 export type ProviderStatus = {
   id: ProviderId;
@@ -99,11 +101,15 @@ export type ChatRequest = {
   trace?: TraceRef;
 };
 
-/** Streams a chat reply; calls `onEvent` for every StreamEvent the server sends. */
+/**
+ * Streams a chat reply; calls `onEvent` for every StreamEvent the server sends.
+ * `onRunId` receives the saved run's id (needed to rate the reply) when the request has a trace.
+ */
 export async function streamChat(
   request: ChatRequest,
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
+  onRunId?: (runId: string) => void,
 ): Promise<void> {
   const res = await fetch('/api/chat', {
     method: 'POST',
@@ -112,6 +118,8 @@ export async function streamChat(
     signal,
   });
   if (!res.ok || !res.body) throw await errorFrom(res);
+  const runId = res.headers.get('X-OpenHarness-Run-Id');
+  if (runId) onRunId?.(runId);
 
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
@@ -132,6 +140,25 @@ export async function streamChat(
 /** Hugging Face routing suffix: '' (router default), 'fastest', 'cheapest', or a provider name. */
 export function withHfRoute(modelId: string, route: string): string {
   return route ? `${modelId}:${route}` : modelId;
+}
+
+// ---- Ratings ----
+
+/** Rates a finished response Bad (-1), Fine (0) or Good (1); null clears the rating. */
+export async function rateRun(runId: string, rating: RunRating | null): Promise<void> {
+  const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/rating`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ rating }),
+  });
+  if (!res.ok) throw await errorFrom(res);
+}
+
+/** Rating counts and the mean rating for each model. */
+export async function fetchRatings(): Promise<RatingSummary[]> {
+  const res = await fetch('/api/ratings');
+  if (!res.ok) throw await errorFrom(res);
+  return res.json();
 }
 
 // ---- Trace history ----

@@ -20,7 +20,8 @@ export type MetricId =
   | 'toxicity'
   | 'bias'
   | 'latency'
-  | 'throughput';
+  | 'throughput'
+  | 'human_rating';
 
 export type ToolCall = {
   name: string;
@@ -40,6 +41,8 @@ export type EvalCase = {
   toolCalls?: ToolCall[];
   /** Tool calls the model should have made. */
   expectedToolCalls?: ToolCall[];
+  /** A person's rating of the answer: -1 (Bad), 0 (Fine) or 1 (Good). */
+  rating?: -1 | 0 | 1;
   /** Natural-log probability of each generated token. */
   logprobs?: number[];
   timing?: {
@@ -60,6 +63,7 @@ export type Requirement =
   | 'expectedToolCalls'
   | 'logprobs'
   | 'timing'
+  | 'rating'
   | 'judge';
 
 export type MetricUnit = 'score' | 'ms' | 'tokens/s' | 'perplexity';
@@ -70,8 +74,11 @@ export type MetricDefinition = {
   /** Metrics that belong together in the UI, e.g. BLEU and ROUGE. */
   group: string;
   description: string;
-  /** `judge` metrics call an LLM; `deterministic` ones are computed locally and cost nothing. */
-  kind: 'deterministic' | 'judge';
+  /**
+   * `judge` metrics call an LLM; `deterministic` ones are computed locally and cost nothing;
+   * `human` ones read a score a person gave.
+   */
+  kind: 'deterministic' | 'judge' | 'human';
   requires: Requirement[];
   unit: MetricUnit;
   higherIsBetter: boolean;

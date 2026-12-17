@@ -3,6 +3,7 @@ import { stream } from 'hono/streaming';
 import { randomUUID } from 'node:crypto';
 import {
   providers as defaultProviders,
+  isRunRating,
   safeErrorMessage,
   type ChatMessage,
   type ModelInfo,
@@ -24,6 +25,8 @@ const EFFORTS: ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 const MAX_PANES = 10;
+/** Response header on /api/chat with the id of the saved run. */
+export const RUN_ID_HEADER = 'X-OpenHarness-Run-Id';
 
 export type AppOptions = {
   /** The .env key for a provider, or undefined. Used when the session has no signed-in account for it. */
@@ -33,6 +36,8 @@ export type AppOptions = {
   traces?: TraceStore;
   /** Sign-in with OpenRouter and Hugging Face. Without it, only .env keys are used. */
   auth?: AuthOptions;
+  /** Providers this server offers, in order. Others are hidden and refused. Defaults to all. */
+  enabledProviders?: ProviderId[];
   now?: () => number;
 };
 
@@ -110,12 +115,22 @@ function parseChatBody(body: unknown): ChatBody | string {
   };
 }
 
-export function createApp({ getKey, providers = defaultProviders, traces, auth: authOptions, now = Date.now }: AppOptions) {
+export function createApp({
+  getKey,
+  providers = defaultProviders,
+  traces,
+  auth: authOptions,
+  enabledProviders = PROVIDER_IDS,
+  now = Date.now,
+}: AppOptions) {
+  const enabled = PROVIDER_IDS.filter((id) => enabledProviders.includes(id));
+  const isEnabled = (id: ProviderId) => enabled.includes(id);
+  const turnedOff = (id: ProviderId) => `${providers[id].label} is turned off on this server.`;
   const app = new Hono();
   // Keyed by provider and a hash of the key, so each account sees the catalog its own key returns.
   const modelCache = new Map<string, { at: number; models: ModelInfo[] }>();
   const labels = Object.fromEntries(PROVIDER_IDS.map((id) => [id, providers[id].label])) as Record<ProviderId, string>;
-  const auth = createAuth(authOptions, { providerIds: PROVIDER_IDS, labels, getEnvKey: getKey, now });
+  const auth = createAuth(authOptions, { providerIds: enabled, labels, getEnvKey: getKey, now });
 
   // Local only. The Host check blocks DNS-rebinding; the Origin check blocks
   // other websites (and other machines on the network) from spending the keys.
@@ -135,6 +150,7 @@ export function createApp({ getKey, providers = defaultProviders, traces, auth: 
   app.get('/api/models', async (c) => {
     const provider = c.req.query('provider');
     if (!isProviderId(provider)) return c.json({ error: `provider must be one of: ${PROVIDER_IDS.join(', ')}.` }, 400);
+    if (!isEnabled(provider)) return c.json({ error: turnedOff(provider) }, 400);
     const apiKey = (await auth.keyFor(c, provider))?.key;
     if (!apiKey) return c.json({ error: notConfigured(providers[provider].label) }, 400);
 
@@ -158,6 +174,7 @@ export function createApp({ getKey, providers = defaultProviders, traces, auth: 
     }
     const parsed = parseChatBody(await c.req.json().catch(() => null));
     if (typeof parsed === 'string') return c.json({ error: parsed }, 400);
+    if (!isEnabled(parsed.provider)) return c.json({ error: turnedOff(parsed.provider) }, 400);
     const apiKey = (await auth.keyFor(c, parsed.provider))?.key;
     if (!apiKey) return c.json({ error: notConfigured(providers[parsed.provider].label) }, 400);
 
@@ -195,6 +212,8 @@ export function createApp({ getKey, providers = defaultProviders, traces, auth: 
 
     c.header('Content-Type', 'application/x-ndjson; charset=utf-8');
     c.header('Cache-Control', 'no-store');
+    // The saved run's id, so the client can rate the response.
+    if (recording) c.header(RUN_ID_HEADER, runId);
     // One StreamEvent per line.
     return stream(c, async (out) => {
       out.onAbort(() => abort.abort());
@@ -282,6 +301,27 @@ export function createApp({ getKey, providers = defaultProviders, traces, auth: 
     return deleted ? c.body(null, 204) : c.json({ error: 'Chat not found.' }, 404);
   });
 
+  // ---- Ratings: Bad (-1), Fine (0), Good (1) ----
+
+  app.put('/api/runs/:id/rating', async (c) => {
+    if (!c.req.header('content-type')?.includes('application/json')) {
+      return c.json({ error: 'Content-Type must be application/json.' }, 415);
+    }
+    const body = (await c.req.json().catch(() => null)) as { rating?: unknown } | null;
+    const rating = body?.rating;
+    if (!body || typeof body !== 'object' || !(rating === null || isRunRating(rating))) {
+      return c.json({ error: 'rating must be -1 (Bad), 0 (Fine), 1 (Good), or null to clear it.' }, 400);
+    }
+    if (!traces) return c.json({ error: 'Trace storage is off, so ratings cannot be saved.' }, 404);
+    const run = traces.getRun(c.req.param('id'));
+    if (!run) return c.json({ error: 'Run not found.' }, 404);
+    if (run.status !== 'done') return c.json({ error: `Run is ${run.status}; only finished responses can be rated.` }, 409);
+    const updated = traces.setRating(run.id, rating, now())!;
+    return c.json({ runId: updated.id, rating: updated.rating ?? null, ratedAt: updated.ratedAt ?? null });
+  });
+
+  app.get('/api/ratings', (c) => c.json(traces?.ratingSummary() ?? []));
+
   // ---- Evaluation metrics ----
 
   app.get('/api/metrics', (c) => c.json(metricDefinitions()));
@@ -290,7 +330,7 @@ export function createApp({ getKey, providers = defaultProviders, traces, auth: 
     if (!c.req.header('content-type')?.includes('application/json')) {
       return c.json({ error: 'Content-Type must be application/json.' }, 415);
     }
-    const parsed = parseEvaluateBody(await c.req.json().catch(() => null), PROVIDER_IDS);
+    const parsed = parseEvaluateBody(await c.req.json().catch(() => null), enabled);
     if (typeof parsed === 'string') return c.json({ error: parsed }, 400);
     if (!traces) return c.json({ error: 'Trace storage is off, so there are no runs to evaluate.' }, 404);
 

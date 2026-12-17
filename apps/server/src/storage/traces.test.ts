@@ -112,3 +112,65 @@ describe('trace store', () => {
     }
   });
 });
+
+describe('ratings', () => {
+  const done = { status: 'done' as const, text: 'answer', reasoning: '' };
+
+  it('sets, changes and clears a rating', () => {
+    const store = openTraceStore(':memory:');
+    store.startRun(run());
+    store.finishRun('run-1', done);
+    expect(store.getRun('run-1')?.rating).toBeUndefined();
+    expect(store.setRating('run-1', -1, 5000)).toMatchObject({ rating: -1, ratedAt: 5000 });
+    expect(store.setRating('run-1', 1, 6000)).toMatchObject({ rating: 1, ratedAt: 6000 });
+    const cleared = store.setRating('run-1', null, 7000);
+    expect(cleared?.rating).toBeUndefined();
+    expect(cleared?.ratedAt).toBeUndefined();
+    expect(store.setRating('run-missing', 0, 0)).toBeUndefined();
+  });
+
+  it('summarizes ratings per model', () => {
+    const store = openTraceStore(':memory:');
+    const ratings: [string, string, -1 | 0 | 1][] = [
+      ['run-1', 'a/model', 1],
+      ['run-2', 'a/model', 1],
+      ['run-3', 'a/model', -1],
+      ['run-4', 'b/model', 0],
+    ];
+    ratings.forEach(([id, model, rating], i) => {
+      store.startRun(run({ id, model, pane: i }));
+      store.finishRun(id, done);
+      store.setRating(id, rating, 1);
+    });
+    store.startRun(run({ id: 'run-unrated', model: 'c/model', pane: 4 }));
+    expect(store.ratingSummary()).toEqual([
+      { provider: 'openrouter', model: 'a/model', count: 3, bad: 1, fine: 0, good: 2, average: 0.333 },
+      { provider: 'openrouter', model: 'b/model', count: 1, bad: 0, fine: 1, good: 0, average: 0 },
+    ]);
+  });
+
+  it('adds the rating columns to a database made before ratings existed', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dir = mkdtempSync(join(tmpdir(), 'openharness-traces-'));
+    try {
+      const path = join(dir, 'old.db');
+      const old = new DatabaseSync(path);
+      old.exec(`
+        create table runs (id text primary key, chat_id text not null, turn_id text not null, pane integer not null,
+          provider text not null, model text not null, temperature real, reasoning_effort text, messages_json text not null,
+          status text not null, text text not null default '', reasoning text not null default '', reasoning_status text,
+          finish_reason text, input_tokens integer, output_tokens integer, reasoning_tokens integer, total_tokens integer,
+          cost_usd real, served_by text, error text, started_at integer not null, first_reasoning_ms integer,
+          first_text_ms integer, total_ms integer);
+        pragma user_version = 1;`);
+      old.close();
+      const store = openTraceStore(path);
+      store.startRun(run());
+      store.finishRun('run-1', done);
+      expect(store.setRating('run-1', 0, 9)).toMatchObject({ rating: 0, ratedAt: 9 });
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

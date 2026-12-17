@@ -7,6 +7,19 @@ import type { ChatMessage, ProviderId, ReasoningEffort, ReasoningStatus } from '
 
 export type RunStatus = 'streaming' | 'done' | 'error' | 'cancelled';
 
+/** A person's rating of a response: Bad (-1), Fine (0) or Good (1). */
+export type RunRating = -1 | 0 | 1;
+
+export const RATINGS: readonly { value: RunRating; label: 'Bad' | 'Fine' | 'Good' }[] = [
+  { value: -1, label: 'Bad' },
+  { value: 0, label: 'Fine' },
+  { value: 1, label: 'Good' },
+];
+
+export function isRunRating(value: unknown): value is RunRating {
+  return value === -1 || value === 0 || value === 1;
+}
+
 export type TraceRun = {
   id: string;
   chatId: string;
@@ -40,6 +53,23 @@ export type TraceRun = {
   firstTextMs?: number;
   /** Milliseconds from start to the end of the run. */
   totalMs?: number;
+  /** The user's rating of the response; undefined until rated. */
+  rating?: RunRating;
+  /** Epoch ms of the latest rating change. */
+  ratedAt?: number;
+};
+
+/** Ratings for one model, across every saved run. */
+export type RatingSummary = {
+  provider: ProviderId;
+  model: string;
+  /** Rated runs. */
+  count: number;
+  bad: number;
+  fine: number;
+  good: number;
+  /** Mean rating, from -1 (all Bad) to 1 (all Good). */
+  average: number;
 };
 
 export type TraceTurn = {

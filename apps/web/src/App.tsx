@@ -5,6 +5,7 @@ import {
   fetchChat,
   fetchChats,
   fetchModels,
+  fetchRatings,
   fetchSession,
   disconnectProvider,
   signOut,
@@ -18,9 +19,12 @@ import {
   type ModelInfo,
   type ProviderId,
   type ProviderStatus,
+  type RatingSummary,
+  type RunRating,
   type SessionInfo,
   type StreamEvent,
 } from './api';
+import { RatingControl, RatingSummaryList } from './Rating';
 import { TraceView } from './TraceView';
 import { Icon, ModelBadge, PROVIDER_STYLE, badgeForId, formatClock, formatMs, formatRelative, type Badge } from './ui';
 
@@ -37,6 +41,9 @@ type Message = {
   finish?: FinishEvent;
   ttftMs?: number;
   totalMs?: number;
+  /** The saved trace run, for rating. Undefined until the server sends it (or when traces are off). */
+  runId?: string;
+  rating?: RunRating;
 };
 
 /** One comparison column: a model (provider|id) and, for Hugging Face, a routing suffix. */
@@ -44,8 +51,8 @@ type Pane = { key: string; route: string };
 
 const PROVIDER_ORDER: ProviderId[] = ['openrouter', 'huggingface'];
 
-// Starting panes for local testing: a free OpenRouter model and a Hugging Face model.
-const DEFAULT_PANES = ['openrouter|nvidia/nemotron-3.5-lightning:free', 'huggingface|openai/gpt-oss-20b'];
+// Starting panes: a free OpenRouter model; defaultPanes() fills the second pane with another free model.
+const DEFAULT_PANES = ['openrouter|nvidia/nemotron-3.5-lightning:free'];
 const MAX_PANES = 3;
 /** localStorage flag: the user chose the .env keys instead of signing in (local development). */
 const ENV_KEYS_FLAG = 'openharness-use-env-keys';
@@ -70,10 +77,21 @@ function formatContext(n?: number): string {
   return n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}K`;
 }
 
+/**
+ * Safe to pick automatically: text in, text out (mirrors `isTextOnly` in @openharness/core, whose
+ * values aren't imported here), and it takes a temperature, which every chat sends. That leaves out
+ * constrained models such as tool-call-only ones, which reject a plain chat request.
+ */
+const isPlainChatModel = (m: ModelInfo) =>
+  (!m.outputModalities || m.outputModalities.every((o) => o === 'text')) &&
+  (!m.supportedParameters || m.supportedParameters.includes('temperature'));
+
+/** The starting panes: DEFAULT_PANES, then free plain chat models, then any plain chat model, then anything. */
 function defaultPanes(catalog: ModelInfo[]): Pane[] {
   const keys = new Set(catalog.map(modelKey));
   const picked = DEFAULT_PANES.filter((k) => keys.has(k));
-  for (const m of [...catalog.filter(isFree), ...catalog]) {
+  const plain = catalog.filter(isPlainChatModel);
+  for (const m of [...plain.filter(isFree), ...plain, ...catalog]) {
     if (picked.length >= 2) break;
     if (!picked.includes(modelKey(m))) picked.push(modelKey(m));
   }
@@ -123,6 +141,8 @@ function runToMessage(run: TraceRun): Message {
         : undefined,
     ttftMs: Number.isFinite(firstToken) ? firstToken : undefined,
     totalMs: run.totalMs,
+    runId: run.id,
+    rating: run.rating,
   };
 }
 
@@ -163,6 +183,10 @@ function applyEvent(m: Message, e: StreamEvent, timing: { ttftMs?: number; total
 }
 
 const PROVIDER_MARK: Record<ProviderId, string> = { openrouter: 'OR', huggingface: 'HF' };
+const BILLING_NOTE: Record<ProviderId, string> = {
+  openrouter: 'OpenRouter creates a key on your account, billed to your credits.',
+  huggingface: 'Hugging Face bills inference to your account.',
+};
 
 function SignInPage({
   providers,
@@ -250,7 +274,7 @@ function SignInPage({
           </div>
 
           <p className="signin-note signin-note--center">
-            OpenRouter creates a key on your account, billed to your credits. Hugging Face bills inference to your account.
+            {(providers ?? []).map((p) => BILLING_NOTE[p.id]).join(' ')}
           </p>
 
           {envProviders.length > 0 && (
@@ -365,6 +389,7 @@ function ChatPane({
   onModelChange,
   onRouteChange,
   onClear,
+  onRate,
 }: {
   model: ModelInfo | undefined;
   route: string;
@@ -374,6 +399,7 @@ function ChatPane({
   onModelChange: (key: string) => void;
   onRouteChange: (route: string) => void;
   onClear: () => void;
+  onRate: (messageId: string, rating: RunRating | undefined) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -529,6 +555,13 @@ function ChatPane({
                     <MessageStats message={message} />
                   </footer>
                 )}
+                {assistant && message.status === 'done' && (
+                  <RatingControl
+                    runId={message.runId}
+                    rating={message.rating}
+                    onChange={(rating) => onRate(message.id, rating)}
+                  />
+                )}
               </article>
             );
           })
@@ -558,6 +591,8 @@ export default function App() {
   const [chatId, setChatId] = useState<string>(() => crypto.randomUUID());
   const [chats, setChats] = useState<TraceChatSummary[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [ratings, setRatings] = useState<RatingSummary[]>([]);
+  const [ratingsError, setRatingsError] = useState<string | null>(null);
   const [view, setView] = useState<'compare' | 'trace'>('compare');
   const [traceChat, setTraceChat] = useState<TraceChat | null>(null);
   const [prompt, setPrompt] = useState('');
@@ -622,7 +657,7 @@ export default function App() {
           setAuthError(null);
         }
         if (configured.length === 0) {
-          errors.push('No provider is connected. Sign in with OpenRouter or Hugging Face from the account menu.');
+          errors.push(`No provider is connected. Sign in with ${session.providers.map((p) => p.label).join(' or ')} from the account menu.`);
         }
         setCatalog(models);
         setCatalogError(errors.join(' ') || null);
@@ -651,9 +686,21 @@ export default function App() {
     }
   }
 
-  // Load the history after sign-in, and refresh it whenever a run finishes.
+  async function refreshRatings() {
+    try {
+      setRatings(await fetchRatings());
+      setRatingsError(null);
+    } catch (error) {
+      setRatingsError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  // Load the history and ratings after sign-in, and refresh them whenever a run finishes.
   useEffect(() => {
-    if (signedIn && !running) void refreshChats();
+    if (signedIn && !running) {
+      void refreshChats();
+      void refreshRatings();
+    }
   }, [signedIn, running]);
 
   if (!signedIn) {
@@ -741,7 +788,7 @@ export default function App() {
       if (id === chatId) newChat();
       setView('compare');
       setTraceChat(null);
-      await refreshChats();
+      await Promise.all([refreshChats(), refreshRatings()]);
     } catch (error) {
       setHistoryError(error instanceof Error ? error.message : String(error));
     }
@@ -802,6 +849,7 @@ export default function App() {
           update((m) => applyEvent(m, streamEvent, timing));
         },
         controller.signal,
+        (runId) => update((m) => ({ ...m, runId })),
       )
         .then(() =>
           update((m) => (m.status === 'streaming' ? { ...m, status: 'error', error: 'The stream ended without a result.' } : m)),
@@ -915,16 +963,14 @@ export default function App() {
                 </button>
                 {openSections.evaluations && (
                   <div className="nav-section-body compact-body">
-                    <button className="capability-item">
-                      <span className="capability-mark"><Icon name="sparkles" size={14} /></span>
-                      <span><strong>Answer quality</strong><small>Accuracy · Relevance</small></span>
-                      <span className="item-count">4</span>
-                    </button>
-                    <button className="capability-item">
-                      <span className="capability-mark"><Icon name="check" size={14} /></span>
-                      <span><strong>Safety & bias</strong><small>3 metrics</small></span>
-                      <span className="draft-badge">DRAFT</span>
-                    </button>
+                    <p className="sidebar-subhead">Ratings <span>average, -1 to 1</span></p>
+                    <RatingSummaryList
+                      summaries={ratings}
+                      error={ratingsError}
+                      nameFor={(provider, model) =>
+                        catalog?.find((m) => m.provider === provider && m.id === model)?.name ?? model
+                      }
+                    />
                     <button className="add-subitem"><Icon name="plus" size={14} /> New evaluation</button>
                   </div>
                 )}
@@ -979,6 +1025,7 @@ export default function App() {
               onContinue={() => void openChat(traceChat.id)}
               onExport={() => downloadTrace(traceChat)}
               onDelete={() => void removeChat(traceChat.id)}
+              onRated={() => void refreshRatings()}
             />
           </div>
         ) : (
@@ -1025,6 +1072,13 @@ export default function App() {
                   }}
                   onRouteChange={(route) => changePane(index, { route })}
                   onClear={() => clearPane(index)}
+                  onRate={(messageId, rating) => {
+                    setMessageMap((current) => ({
+                      ...current,
+                      [index]: (current[index] ?? []).map((m) => (m.id === messageId ? { ...m, rating } : m)),
+                    }));
+                    void refreshRatings();
+                  }}
                 />
               ))}
             </div>

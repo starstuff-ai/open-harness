@@ -28,7 +28,7 @@ describe('registry', () => {
   it('lists every metric once, without compute functions', () => {
     const ids = METRICS.map((m) => m.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(ids).toHaveLength(14);
+    expect(ids).toHaveLength(15);
     expect(metricDefinitions().every((d) => !('compute' in d))).toBe(true);
   });
 });
@@ -146,6 +146,15 @@ describe('latency and throughput', () => {
 
   it('is skipped without a token count', async () => {
     expect((await one('throughput', { timing: { totalMs: 100 } })).status).toBe('skipped');
+  });
+});
+
+describe('human rating', () => {
+  it('reports the rating a person gave, and skips unrated runs', async () => {
+    expect(await one('human_rating', { rating: -1 })).toMatchObject({ status: 'ok', value: -1, details: { label: 'Bad' } });
+    expect(await one('human_rating', { rating: 0 })).toMatchObject({ status: 'ok', value: 0, details: { label: 'Fine' } });
+    expect(await one('human_rating', { rating: 1 })).toMatchObject({ status: 'ok', value: 1, details: { label: 'Good' } });
+    expect(await one('human_rating', {})).toMatchObject({ status: 'skipped' });
   });
 });
 
@@ -314,6 +323,19 @@ describe('metrics API', () => {
     ]);
     expect(providers.openrouter.requests).toEqual([expect.objectContaining({ model: 'judge/model', temperature: 0 })]);
     expect(JSON.stringify(body)).not.toContain(KEY);
+  });
+
+  it('reads the saved rating for Human Rating', async () => {
+    const { app, post } = setupApi();
+    const skipped = (await (await post({ runIds: ['run-done-1'], metrics: ['human_rating'] })).json()) as {
+      results: { metrics: { status: string }[] }[];
+    };
+    expect(skipped.results[0].metrics[0].status).toBe('skipped');
+    await app.request('/api/runs/run-done-1/rating', { method: 'PUT', headers: local, body: JSON.stringify({ rating: -1 }) });
+    const rated = (await (await post({ runIds: ['run-done-1'], metrics: ['human_rating'] })).json()) as {
+      results: { metrics: { status: string; value?: number }[] }[];
+    };
+    expect(rated.results[0].metrics[0]).toMatchObject({ status: 'ok', value: -1 });
   });
 
   it('rejects unknown metrics, unknown runs, unfinished runs and unconfigured judges', async () => {

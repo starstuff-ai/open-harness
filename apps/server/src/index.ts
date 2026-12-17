@@ -29,7 +29,16 @@ const secretKey = loadSecretKey(process.env.OPENHARNESS_SECRET, join(dirname(dbP
 const authStore = openAuthStore(dbPath, secretKey);
 const keyLimit = Number(process.env.OPENROUTER_OAUTH_KEY_LIMIT);
 
+// Providers offered on this server (comma-separated). Hugging Face is postponed, so OpenRouter only by default.
+const PROVIDER_CHOICES: ProviderId[] = ['openrouter', 'huggingface'];
+const enabledProviders = (process.env.OPENHARNESS_PROVIDERS ?? 'openrouter')
+  .split(',')
+  .map((p) => p.trim())
+  .filter((p): p is ProviderId => (PROVIDER_CHOICES as string[]).includes(p));
+if (!enabledProviders.length) throw new Error('OPENHARNESS_PROVIDERS must name at least one of: openrouter, huggingface.');
+
 const app = createApp({
+  enabledProviders,
   // .env keys are a fallback for local development, used when the session has no signed-in account.
   getKey: (provider) => process.env[KEY_ENV[provider]]?.trim() || undefined,
   traces,
@@ -47,9 +56,9 @@ const app = createApp({
 const port = Number(process.env.API_PORT ?? 8787);
 // Bound to loopback only: never reachable from other machines.
 serve({ fetch: app.fetch, hostname: '127.0.0.1', port }, (info) => {
-  const configured = (Object.keys(KEY_ENV) as ProviderId[]).filter((p) => process.env[KEY_ENV[p]]?.trim());
+  const configured = enabledProviders.filter((p) => process.env[KEY_ENV[p]]?.trim());
   console.log(`OpenHarness API on http://127.0.0.1:${info.port} (.env keys: ${configured.join(', ') || 'none'})`);
-  console.log(`Sign-in: OpenRouter on, Hugging Face ${process.env.HF_OAUTH_CLIENT_ID?.trim() ? 'on' : 'off (set HF_OAUTH_CLIENT_ID)'}`);
+  console.log(`Providers: ${enabledProviders.join(', ')} (set OPENHARNESS_PROVIDERS to change)`);
   console.log(`Traces: ${dbPath}`);
 });
 

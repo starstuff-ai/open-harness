@@ -11,3 +11,4 @@ export {
   type HfRoute,
 } from './providers/huggingface';
 export * from './traces';
+export { isChatModel, isTextOnly } from './providers/modalities';

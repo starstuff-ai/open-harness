@@ -1,4 +1,5 @@
 import type { TraceChat, TraceRun } from './api';
+import { RatingControl } from './Rating';
 import { Icon, ModelBadge, PROVIDER_STYLE, badgeForId, formatClock, formatCost, formatMs } from './ui';
 
 const STATUS_LABEL: Record<TraceRun['status'], string> = {
@@ -44,7 +45,7 @@ function Timeline({ run }: { run: TraceRun }) {
   );
 }
 
-function RunCard({ run }: { run: TraceRun }) {
+function RunCard({ run, onRated }: { run: TraceRun; onRated?: () => void }) {
   const facts: [string, string | number | undefined][] = [
     ['Temperature', run.temperature],
     ['Reasoning effort', run.reasoningEffort ?? 'Model default'],
@@ -96,6 +97,7 @@ function RunCard({ run }: { run: TraceRun }) {
       )}
 
       {run.text && <div className="trace-output">{run.text}</div>}
+      {run.status === 'done' && <RatingControl runId={run.id} rating={run.rating} onChange={onRated} />}
 
       <details className="trace-request">
         <summary>Request · {run.messages.length} message{run.messages.length === 1 ? '' : 's'}</summary>
@@ -118,12 +120,15 @@ export function TraceView({
   onContinue,
   onExport,
   onDelete,
+  onRated,
 }: {
   chat: TraceChat;
   onBack: () => void;
   onContinue: () => void;
   onExport: () => void;
   onDelete: () => void;
+  /** A run's rating changed. */
+  onRated?: () => void;
 }) {
   const runs = chat.turns.flatMap((t) => t.runs);
   const totals = [
@@ -164,7 +169,7 @@ export function TraceView({
             <p className="trace-prompt">{turn.prompt}</p>
             <div className={`trace-runs trace-runs--${Math.min(turn.runs.length, 3)}`}>
               {turn.runs.map((run) => (
-                <RunCard key={run.id} run={run} />
+                <RunCard key={run.id} run={run} onRated={onRated} />
               ))}
             </div>
           </section>

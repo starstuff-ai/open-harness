@@ -1,5 +1,6 @@
 import { createHuggingFace } from '@ai-sdk/huggingface';
 import { fetchJson, streamFromModel } from '../stream';
+import { isChatModel } from './modalities';
 import type { ModelInfo, ModelRoute, ProviderAdapter } from '../types';
 
 export const HUGGINGFACE_BASE_URL = 'https://router.huggingface.co/v1';
@@ -78,6 +79,7 @@ export function toModelInfo(m: HfModel): ModelInfo {
     provider: 'huggingface',
     id: m.id,
     name: m.id,
+    outputModalities: m.architecture?.output_modalities,
     contextLength: contextLengths.length ? Math.max(...contextLengths) : undefined,
     // The price the `:cheapest` route would pay. Each route carries its own price.
     pricing: cheapest?.pricing,
@@ -117,7 +119,7 @@ export function createHuggingFaceAdapter(): ProviderAdapter {
       const base = ctx.baseURL ?? HUGGINGFACE_BASE_URL;
       const body = await fetchJson<{ data?: HfModel[] }>(`${base}/models`, 'huggingface', ctx);
       return (body.data ?? [])
-        .filter((m) => m.architecture?.output_modalities?.includes('text') ?? true)
+        .filter((m) => isChatModel(m.architecture?.output_modalities))
         .map(toModelInfo);
     },
   };

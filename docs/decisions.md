@@ -2,6 +2,44 @@
 
 Dated record of choices that shape the codebase. Newest first.
 
+## 2026-12-17: Which models the chat lists and picks by default
+
+**Bug:** the second default pane opened on `google/lyria-4`. Its output modalities are `["text", "audio"]` and its token prices are 0, so it passed the "outputs text" check and looked free. It refuses any request that doesn't ask for audio (HTTP 400).
+
+- **The model list (`isChatModel` in `packages/core/providers/modalities.ts`):** a model must output text and must not output audio or video. The chat only sends text and can't play audio or video. Models that output images and text stay, because they answer text-only requests; so does the Auto router.
+  - Applies to both adapters.
+  - On 2026-12-17 this removed 7 OpenRouter models: 5 audio and 2 video.
+- **The default panes (`defaultPanes` in `App.tsx`):** they only pick a model that outputs text alone and accepts `temperature`, because every chat sends one.
+  - The `temperature` check leaves out constrained models such as `scaledown/toolcall-fast:free`, which only answers requests that include `tools`.
+  - These models stay in the list, because some reasoning models also don't list `temperature`, and OpenRouter ignores settings a model doesn't support.
+- **`ModelInfo`** gains `outputModalities` and `supportedParameters`, from the provider's catalog.
+
+## 2026-12-17: Response ratings (Bad, Fine, Good)
+
+**What:** each finished response can be rated Bad (-1), Fine (0) or Good (1). The rating is stored on its run and used as a metric.
+
+- **Storage:** two nullable columns on `runs`, `rating` (with a `check` for -1, 0 or 1) and `rated_at`. `null` means not rated, which is different from Fine (0). Schema version 2. Existing databases get the columns from an `alter table` on open, so no data is moved.
+- **One rating per run, last write wins.** There is one local user per database today. Per-user ratings come with per-user traces when hosting is built.
+- **Routes:**
+  - `PUT /api/runs/:id/rating` with `{ "rating": -1 | 0 | 1 | null }`. It returns 400 for any other value, 404 for an unknown run, and 409 for a run that isn't `done`, since rating an error or a cancelled stream would skew the averages.
+  - `GET /api/ratings` gives each model's counts and its mean.
+- **Run id to the browser:** `/api/chat` sends the saved run's id in an `X-OpenHarness-Run-Id` response header. The stream events and the client's `runId` are unchanged. The server still makes the id; the client never chooses it.
+- **Metric:** `human_rating` is a third kind, `human`, next to `deterministic` and `judge`. It needs a new requirement, `rating`, and is skipped with a reason when the run isn't rated.
+- **UI:** a `RatingControl` in the comparison pane and the trace view saves on click and rolls back if the save fails. Clicking the selected rating clears it. The web app keeps its own copy of the labels, because importing values from `@openharness/core` would bundle the provider SDKs into the browser.
+- **Replaces** the "Human Pass / Fail scoring" backlog item. A three-point scale keeps Fine apart from Bad, and the -1 to 1 range makes the average easy to read.
+
+## 2026-12-17: Hugging Face postponed; OpenRouter only by default
+
+**Hugging Face is turned off, not removed.** Local testing hit problems with it, so the product focuses on OpenRouter models for now. `OPENHARNESS_PROVIDERS` (default `openrouter`) sets which providers the server offers; `createApp({ enabledProviders })` defaults to all, so tests and code can still turn Hugging Face on.
+
+- A turned-off provider disappears from `/api/providers` and `/api/session`, so the sign-in page, account menu and model catalog never show it.
+- A turned-off provider is refused everywhere, even with a key in `.env`:
+  - `/api/models` and `/api/chat` return 400 ("… is turned off on this server").
+  - Sign-in routes return 404.
+  - It can't be chosen as a metrics judge.
+- The Hugging Face adapter, routing and OAuth code stay as they are, with their tests. Turning it back on is a config change: `OPENHARNESS_PROVIDERS=openrouter,huggingface`.
+- Saved chats with Hugging Face runs still open in history and the trace view. Their panes show the model as unavailable.
+
 ## 2026-12-16: Install-time permissions and release housekeeping
 
 - **pnpm `permissions` deny both pending requests** in `pnpm-workspace.yaml`:

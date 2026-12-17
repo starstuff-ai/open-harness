@@ -91,6 +91,10 @@ export type ModelInfo = {
   contextLength?: number;
   pricing?: Pricing;
   supportsReasoning: boolean;
+  /** What the model can output, e.g. ['text'] or ['image', 'text'], when the provider reports it. */
+  outputModalities?: string[];
+  /** Request parameters the model accepts, e.g. 'temperature' or 'tools', when the provider reports them. */
+  supportedParameters?: string[];
   /** Hugging Face only: the upstream providers that serve this model. */
   routes?: ModelRoute[];
 };

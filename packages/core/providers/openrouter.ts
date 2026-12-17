@@ -1,5 +1,6 @@
 import { createOpenRouter } from '@openrouter/ai-sdk-provider';
 import { fetchJson, streamFromModel } from '../stream';
+import { isChatModel } from './modalities';
 import type { ModelInfo, ProviderAdapter } from '../types';
 
 export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
@@ -32,6 +33,8 @@ export function toModelInfo(m: OpenRouterModel): ModelInfo {
     contextLength: m.context_length ?? undefined,
     pricing: { inputPerMTok: perMillion(m.pricing?.prompt), outputPerMTok: perMillion(m.pricing?.completion) },
     supportsReasoning: Boolean(m.reasoning) || (m.supported_parameters ?? []).includes('reasoning'),
+    outputModalities: m.architecture?.output_modalities,
+    supportedParameters: m.supported_parameters,
   };
 }
 
@@ -69,7 +72,7 @@ export function createOpenRouterAdapter(attribution: OpenRouterAttribution = {})
       const base = ctx.baseURL ?? OPENROUTER_BASE_URL;
       const body = await fetchJson<{ data?: OpenRouterModel[] }>(`${base}/models`, 'openrouter', ctx);
       return (body.data ?? [])
-        .filter((m) => m.architecture?.output_modalities?.includes('text') ?? true)
+        .filter((m) => isChatModel(m.architecture?.output_modalities))
         .map(toModelInfo);
     },
   };

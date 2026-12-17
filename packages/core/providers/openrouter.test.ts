@@ -167,7 +167,7 @@ describe('openrouter adapter: stream', () => {
 });
 
 describe('openrouter adapter: listModels', () => {
-  it('maps the catalog to per-1M prices and skips non-text models', async () => {
+  it('maps the catalog to per-1M prices and skips models the chat cannot use', async () => {
     const { fetch, requests } = fakeFetch(() =>
       jsonResponse({
         data: [
@@ -193,6 +193,23 @@ describe('openrouter adapter: listModels', () => {
             pricing: { prompt: '0', completion: '0' },
             architecture: { output_modalities: ['image'] },
           },
+          {
+            // Zero-priced like a free model, but it refuses requests that don't ask for audio.
+            id: 'google/lyria-4',
+            name: 'Google: Lyria 4',
+            pricing: { prompt: '0', completion: '0' },
+            architecture: { output_modalities: ['text', 'audio'] },
+          },
+          {
+            id: 'some/video-model',
+            pricing: { prompt: '0.000001', completion: '0.000001' },
+            architecture: { output_modalities: ['text', 'video'] },
+          },
+          {
+            id: 'some/image-and-text-model',
+            pricing: { prompt: '0.000001', completion: '0.000001' },
+            architecture: { output_modalities: ['image', 'text'] },
+          },
         ],
       }),
     );
@@ -200,7 +217,9 @@ describe('openrouter adapter: listModels', () => {
     const models = await adapter.listModels({ apiKey: FAKE_OPENROUTER_KEY, fetch });
 
     expect(requests[0].url).toBe('https://openrouter.ai/api/v1/models');
-    expect(models.map((m) => m.id)).toEqual(['deepseek/deepseek-r1', 'openrouter/auto']);
+    expect(models.map((m) => m.id)).toEqual(['deepseek/deepseek-r1', 'openrouter/auto', 'some/image-and-text-model']);
+    expect(models[2].outputModalities).toEqual(['image', 'text']);
+    expect(models[0].supportedParameters).toEqual(['reasoning', 'temperature']);
     expect(models[0]).toMatchObject({
       provider: 'openrouter',
       name: 'DeepSeek: R1',

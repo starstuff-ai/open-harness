@@ -225,3 +225,119 @@ describe('trace recording', () => {
     expect((await app.request(`/api/chats/${trace.chatId}`, { headers: local })).status).toBe(404);
   });
 });
+
+describe('ratings', () => {
+  const trace = { chatId: 'chat-12345678', turnId: 'turn-12345678', pane: 0 };
+  const rate = (app: ReturnType<typeof setup>['app'], id: string, body: unknown) =>
+    app.request(`/api/runs/${id}/rating`, {
+      method: 'PUT',
+      headers: { ...local, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  async function ratedSetup(events?: StreamEvent[]) {
+    const ctx = setup({ openrouter: KEY }, events);
+    const res = await postChat(ctx.app, { ...chatBody, trace });
+    await res.text();
+    return { ...ctx, runId: res.headers.get('X-OpenHarness-Run-Id')! };
+  }
+
+  it('returns the saved run id with the chat stream, and none when not recording', async () => {
+    const { runId, traces } = await ratedSetup();
+    expect(traces.getRun(runId)?.status).toBe('done');
+    const { app } = setup();
+    const res = await postChat(app, chatBody);
+    await res.text();
+    expect(res.headers.get('X-OpenHarness-Run-Id')).toBeNull();
+  });
+
+  it('saves Bad (-1), Fine (0) and Good (1), clears with null, and summarizes per model', async () => {
+    const { app, runId, advance } = await ratedSetup();
+    advance(50);
+    for (const rating of [-1, 0, 1]) {
+      const res = await rate(app, runId, { rating });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ runId, rating, ratedAt: 50 });
+    }
+    const chat = await (await app.request(`/api/chats/${trace.chatId}`, { headers: local })).json();
+    expect(chat.turns[0].runs[0]).toMatchObject({ rating: 1, ratedAt: 50 });
+    const summary = await (await app.request('/api/ratings', { headers: local })).json();
+    expect(summary).toEqual([
+      { provider: 'openrouter', model: 'vendor/model', count: 1, bad: 0, fine: 0, good: 1, average: 1 },
+    ]);
+    expect(await (await rate(app, runId, { rating: null })).json()).toEqual({ runId, rating: null, ratedAt: null });
+    expect(await (await app.request('/api/ratings', { headers: local })).json()).toEqual([]);
+  });
+
+  it.each([[{ rating: 2 }], [{ rating: 'good' }], [{ rating: 0.5 }], [{}], [null]])(
+    'rejects invalid ratings (%#)',
+    async (body) => {
+      const { app, runId } = await ratedSetup();
+      expect((await rate(app, runId, body)).status).toBe(400);
+    },
+  );
+
+  it('rejects unknown and unfinished runs', async () => {
+    const { app } = setup();
+    expect((await rate(app, 'run-missing', { rating: 1 })).status).toBe(404);
+    const failed = await ratedSetup([{ type: 'error', message: 'boom' }]);
+    expect((await rate(failed.app, failed.runId, { rating: 1 })).status).toBe(409);
+  });
+
+  it('is local-only', async () => {
+    const { app, runId } = await ratedSetup();
+    const res = await app.request(`/api/runs/${runId}/rating`, {
+      method: 'PUT',
+      headers: { host: 'localhost:8443', origin: 'https://evil.example', 'content-type': 'application/json' },
+      body: JSON.stringify({ rating: 1 }),
+    });
+    expect(res.status).toBe(403);
+  });
+});
+
+describe('enabled providers', () => {
+  function offSetup() {
+    const providers = { openrouter: fakeAdapter('openrouter'), huggingface: fakeAdapter('huggingface') };
+    const keys: Partial<Record<ProviderId, string>> = { openrouter: KEY, huggingface: 'hf_enabledtest000000000000000000' };
+    const app = createApp({
+      getKey: (p) => keys[p],
+      providers,
+      traces: openTraceStore(':memory:'),
+      enabledProviders: ['openrouter'],
+    });
+    return { app, providers };
+  }
+
+  it('hides a turned-off provider from the provider list and the session', async () => {
+    const { app } = offSetup();
+    const list = (await (await app.request('/api/providers', { headers: local })).json()) as { id: string }[];
+    expect(list.map((p) => p.id)).toEqual(['openrouter']);
+    const session = (await (await app.request('/api/session', { headers: local })).json()) as { providers: { id: string }[] };
+    expect(session.providers.map((p) => p.id)).toEqual(['openrouter']);
+  });
+
+  it('refuses models, chat, sign-in and judging for a turned-off provider, even with a key in .env', async () => {
+    const { app, providers } = offSetup();
+    const models = await app.request('/api/models?provider=huggingface', { headers: local });
+    expect(models.status).toBe(400);
+    expect(await models.json()).toEqual({ error: 'Hugging Face is turned off on this server.' });
+
+    const chat = await postChat(app, { ...chatBody, provider: 'huggingface' });
+    expect(chat.status).toBe(400);
+    expect(providers.huggingface.calls).toHaveLength(0);
+
+    expect((await app.request('/api/auth/huggingface/start', { headers: local })).status).toBe(404);
+
+    const judge = await app.request('/api/metrics/evaluate', {
+      method: 'POST',
+      headers: { ...local, 'content-type': 'application/json' },
+      body: JSON.stringify({ runIds: ['run-00000001'], metrics: ['toxicity'], judge: { provider: 'huggingface', model: 'm' } }),
+    });
+    expect(judge.status).toBe(400);
+  });
+
+  it('still serves the enabled provider', async () => {
+    const { app } = offSetup();
+    expect((await app.request('/api/models?provider=openrouter', { headers: local })).status).toBe(200);
+  });
+});
