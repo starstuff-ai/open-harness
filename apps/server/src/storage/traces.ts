@@ -245,6 +245,11 @@ export function openTraceStore(path: string) {
       return { ...toSummary(row), turns };
     },
 
+    getRun(id: string): TraceRun | undefined {
+      const row = db.prepare('select * from runs where id = ?').get(id) as Row | undefined;
+      return row ? toRun(row) : undefined;
+    },
+
     deleteChat(id: string): boolean {
       return Number(db.prepare('delete from chats where id = ?').run(id).changes) > 0;
     },

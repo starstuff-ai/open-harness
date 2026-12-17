@@ -40,7 +40,9 @@ react(),
       strictPort: true,
       // The local API server (apps/server) holds the provider keys.
       proxy: {
-        '/api': `http://127.0.0.1:${process.env.API_PORT || '8787'}`,
+        // Keep the browser's Host header (the string shorthand rewrites it to the target).
+        // The API builds sign-in callback URLs from it, so they point back at this origin.
+        '/api': { target: `http://127.0.0.1:${process.env.API_PORT || '8787'}`, changeOrigin: false },
       },
       // Tool files are separate from application source and must not trigger preview updates.
       watch: {

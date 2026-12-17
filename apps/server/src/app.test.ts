@@ -85,8 +85,8 @@ describe('GET /api/providers', () => {
     const res = await app.request('/api/providers', { headers: local });
     const text = await res.text();
     expect(JSON.parse(text)).toEqual([
-      { id: 'openrouter', label: 'OpenRouter', configured: true },
-      { id: 'huggingface', label: 'Hugging Face', configured: false },
+      { id: 'openrouter', label: 'OpenRouter', configured: true, source: 'env', signInAvailable: false },
+      { id: 'huggingface', label: 'Hugging Face', configured: false, source: null, signInAvailable: false },
     ]);
     expect(text).not.toContain(KEY);
   });
@@ -108,7 +108,9 @@ describe('GET /api/models', () => {
     const { app } = setup();
     const res = await app.request('/api/models?provider=huggingface', { headers: local });
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: 'Hugging Face is not configured. Add its key to .env.' });
+    expect(await res.json()).toEqual({
+      error: 'Hugging Face is not connected. Sign in with Hugging Face, or add its key to .env.',
+    });
   });
 });
 

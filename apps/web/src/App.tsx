@@ -5,7 +5,11 @@ import {
   fetchChat,
   fetchChats,
   fetchModels,
-  fetchProviders,
+  fetchSession,
+  disconnectProvider,
+  signOut,
+  startSignIn,
+  takeAuthError,
   streamChat,
   withHfRoute,
   type TraceChat,
@@ -14,6 +18,7 @@ import {
   type ModelInfo,
   type ProviderId,
   type ProviderStatus,
+  type SessionInfo,
   type StreamEvent,
 } from './api';
 import { TraceView } from './TraceView';
@@ -42,6 +47,10 @@ const PROVIDER_ORDER: ProviderId[] = ['openrouter', 'huggingface'];
 // Starting panes for local testing: a free OpenRouter model and a Hugging Face model.
 const DEFAULT_PANES = ['openrouter|nvidia/nemotron-3.5-lightning:free', 'huggingface|openai/gpt-oss-20b'];
 const MAX_PANES = 3;
+/** localStorage flag: the user chose the .env keys instead of signing in (local development). */
+const ENV_KEYS_FLAG = 'openharness-use-env-keys';
+/** Read once at load: StrictMode runs state initializers twice, and reading clears it from the URL. */
+const INITIAL_AUTH_ERROR = takeAuthError();
 const MENU_LIMIT = 40;
 
 const modelKey = (m: Pick<ModelInfo, 'provider' | 'id'>) => `${m.provider}|${m.id}`;
@@ -153,8 +162,18 @@ function applyEvent(m: Message, e: StreamEvent, timing: { ttftMs?: number; total
   }
 }
 
-function SignInPage({ onSignIn }: { onSignIn: () => void }) {
-  const [showPassword, setShowPassword] = useState(false);
+const PROVIDER_MARK: Record<ProviderId, string> = { openrouter: 'OR', huggingface: 'HF' };
+
+function SignInPage({
+  providers,
+  error,
+  onUseEnvKeys,
+}: {
+  providers: ProviderStatus[] | null;
+  error: string | null;
+  onUseEnvKeys: () => void;
+}) {
+  const envProviders = (providers ?? []).filter((p) => p.source === 'env');
 
   return (
     <main className="signin-page">
@@ -193,10 +212,6 @@ function SignInPage({ onSignIn }: { onSignIn: () => void }) {
           <span className="orbit-node orbit-node--three">A</span>
           <span className="orbit-node orbit-node--four">G</span>
         </div>
-        <footer className="story-footer">
-          <div className="avatar-stack"><span>AK</span><span>JM</span><span>SL</span></div>
-          <p><strong>Trusted by 2,000+ builders</strong><small>Shipping better AI products every day</small></p>
-        </footer>
       </section>
 
       <section className="signin-panel">
@@ -207,52 +222,118 @@ function SignInPage({ onSignIn }: { onSignIn: () => void }) {
         <div className="signin-card">
           <header>
             <span className="welcome-mark"><Icon name="bolt" size={20} /></span>
-            <h2>Welcome back</h2>
-            <p>Sign in to continue to your workspace</p>
+            <h2>Sign in to OpenHarness</h2>
+            <p>Connect a model provider account. Your key stays on the OpenHarness server and never reaches the browser.</p>
           </header>
 
-          <div className="sso-row">
-            <button type="button" onClick={onSignIn}><span className="google-mark">G</span> Continue with Google</button>
-            <button type="button" onClick={onSignIn} aria-label="Continue with GitHub">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M12 2a10 10 0 0 0-3.2 19.5c.5.1.7-.2.7-.5v-1.9c-2.8.6-3.4-1.2-3.4-1.2-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 0 1.6 1 1.6 1 .9 1.6 2.4 1.1 2.9.9.1-.7.4-1.1.7-1.4-2.3-.3-4.7-1.1-4.7-5a3.9 3.9 0 0 1 1-2.7c-.1-.3-.4-1.3.1-2.7 0 0 .9-.3 2.8 1a9.6 9.6 0 0 1 5.1 0c2-1.3 2.8-1 2.8-1 .6 1.4.2 2.4.1 2.7a3.9 3.9 0 0 1 1 2.7c0 3.9-2.4 4.7-4.7 5 .4.3.7.9.7 1.8V21c0 .3.2.6.7.5A10 10 0 0 0 12 2Z" />
-              </svg>
-            </button>
+          {error && <p className="signin-error" role="alert">{error}</p>}
+
+          <div className="provider-signin">
+            {(providers ?? []).map((p) => (
+              <div key={p.id}>
+                <button
+                  type="button"
+                  onClick={() => startSignIn(p.id)}
+                  disabled={!p.signInAvailable}
+                >
+                  <span className="provider-mark" style={{ color: PROVIDER_STYLE[p.id].color, background: PROVIDER_STYLE[p.id].tint }}>
+                    {PROVIDER_MARK[p.id]}
+                  </span>
+                  Continue with {p.label}
+                </button>
+                {!p.signInAvailable && p.id === 'huggingface' && (
+                  <small className="signin-note">Not set up on this server: add HF_OAUTH_CLIENT_ID to .env.</small>
+                )}
+              </div>
+            ))}
+            {providers === null && <p className="signin-note">Connecting to the OpenHarness server…</p>}
           </div>
 
-          <div className="signin-divider"><span>or continue with email</span></div>
+          <p className="signin-note signin-note--center">
+            OpenRouter creates a key on your account, billed to your credits. Hugging Face bills inference to your account.
+          </p>
 
-          <form onSubmit={(event) => { event.preventDefault(); onSignIn(); }}>
-            <label>
-              <span>Email address</span>
-              <input type="email" placeholder="you@company.com" required />
-            </label>
-            <label>
-              <span>Password <button type="button">Forgot password?</button></span>
-              <div className="password-field">
-                <input type={showPassword ? 'text' : 'password'} placeholder="Enter your password" minLength={6} required />
-                <button type="button" onClick={() => setShowPassword((current) => !current)}>
-                  {showPassword ? 'Hide' : 'Show'}
-                </button>
-              </div>
-            </label>
-            <label className="remember-row">
-              <input type="checkbox" defaultChecked />
-              <span>Keep me signed in</span>
-            </label>
-            <button className="signin-submit" type="submit">Sign in to OpenHarness <span>→</span></button>
-          </form>
-
-          <p className="signup-link">New to OpenHarness? <button onClick={onSignIn}>Create an account</button></p>
+          {envProviders.length > 0 && (
+            <>
+              <div className="signin-divider"><span>or, for local development</span></div>
+              <button type="button" className="signin-env" onClick={onUseEnvKeys}>
+                Use keys from .env ({envProviders.map((p) => p.label).join(', ')})
+              </button>
+            </>
+          )}
         </div>
         <footer className="signin-legal">
-          <span>© 2025 OpenHarness</span>
-          <a href="#">Privacy</a>
-          <a href="#">Terms</a>
-          <a href="#">Help</a>
+          <span>OpenHarness · open source</span>
+          <a href="https://github.com/starstuff-ai/open-harness" target="_blank" rel="noreferrer">GitHub</a>
         </footer>
       </section>
     </main>
+  );
+}
+
+function AccountMenu({
+  providers,
+  onChanged,
+  onSignOut,
+}: {
+  providers: ProviderStatus[];
+  onChanged: () => void;
+  onSignOut: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const primary = providers.find((p) => p.source === 'account')?.account;
+  const initials = (primary?.name ?? 'OH').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'OH';
+
+  async function act(action: () => Promise<void>, after: () => void) {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      after();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="account-menu">
+      <button className="avatar" onClick={() => setOpen((v) => !v)} aria-label="Account" aria-expanded={open}>
+        {primary?.avatarUrl ? <img src={primary.avatarUrl} alt="" /> : initials}
+      </button>
+      {open && (
+        <div className="account-popover" role="menu">
+          <p className="account-heading">Model providers</p>
+          {providers.map((p) => (
+            <div className="account-row" key={p.id}>
+              <span className="provider-mark" style={{ color: PROVIDER_STYLE[p.id].color, background: PROVIDER_STYLE[p.id].tint }}>
+                {PROVIDER_MARK[p.id]}
+              </span>
+              <span className="account-name">
+                <strong>{p.label}</strong>
+                <small>
+                  {p.source === 'account'
+                    ? `Signed in${p.account?.name ? ` as ${p.account.name}` : ''}`
+                    : p.source === 'env'
+                      ? 'Using the .env key'
+                      : 'Not connected'}
+                </small>
+              </span>
+              {p.source === 'account' ? (
+                <button disabled={busy} onClick={() => void act(() => disconnectProvider(p.id), onChanged)}>Disconnect</button>
+              ) : p.signInAvailable ? (
+                <button disabled={busy} onClick={() => startSignIn(p.id)}>Connect</button>
+              ) : null}
+            </div>
+          ))}
+          {error && <p className="account-error">{error}</p>}
+          <button className="account-signout" disabled={busy} onClick={() => void act(signOut, onSignOut)}>Sign out</button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -460,8 +541,14 @@ function ChatPane({
 }
 
 export default function App() {
-  const [signedIn, setSignedIn] = useState(false);
-  const [providerStatus, setProviderStatus] = useState<ProviderStatus[]>([]);
+  const [session, setSession] = useState<SessionInfo | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  // A failed sign-in redirects back with ?auth_error=. Shown once, on the sign-in page or with the catalog errors.
+  const [authError, setAuthError] = useState(INITIAL_AUTH_ERROR);
+  const [useEnvKeys, setUseEnvKeys] = useState(() => localStorage.getItem(ENV_KEYS_FLAG) === '1');
+  const providerStatus = session?.providers ?? [];
+  // Signed in with a provider account, or chose to use the .env keys for local development.
+  const signedIn = Boolean(session && (session.signedIn || (useEnvKeys && session.providers.some((p) => p.source === 'env'))));
   const [catalog, setCatalog] = useState<ModelInfo[] | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [panes, setPanes] = useState<Pane[]>([]);
@@ -491,24 +578,51 @@ export default function App() {
     localStorage.setItem('openharness-theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
-  // Load which providers have keys, then their model catalogs (cached server-side).
+  async function loadSession() {
+    try {
+      setSession(await fetchSession());
+      setSessionError(null);
+    } catch (error) {
+      setSessionError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   useEffect(() => {
-    if (!signedIn || catalog) return;
+    void loadSession();
+  }, []);
+
+  /** After connecting or disconnecting a provider: reload the session and the model catalog. */
+  function providersChanged() {
+    setCatalog(null);
+    void loadSession();
+  }
+
+  function signedOut() {
+    localStorage.removeItem(ENV_KEYS_FLAG);
+    setUseEnvKeys(false);
+    setPanes([]);
+    providersChanged();
+  }
+
+  // Once signed in, load the model catalogs of the providers that have a key (cached server-side).
+  useEffect(() => {
+    if (!signedIn || catalog || !session) return;
     let cancelled = false;
     (async () => {
       try {
-        const statuses = await fetchProviders();
-        if (cancelled) return;
-        setProviderStatus(statuses);
-        const configured = statuses.filter((s) => s.configured);
+        const configured = session.providers.filter((s) => s.configured);
         const results = await Promise.allSettled(configured.map((s) => fetchModels(s.id)));
         if (cancelled) return;
         const models = results.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
         const errors = results.flatMap((r, i) =>
           r.status === 'rejected' ? [`${configured[i].label}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`] : [],
         );
+        if (authError) {
+          errors.unshift(authError);
+          setAuthError(null);
+        }
         if (configured.length === 0) {
-          errors.push('No provider keys found. Add OPENROUTER_API_KEY or HF_TOKEN to .env, then restart `pnpm dev`.');
+          errors.push('No provider is connected. Sign in with OpenRouter or Hugging Face from the account menu.');
         }
         setCatalog(models);
         setCatalogError(errors.join(' ') || null);
@@ -520,7 +634,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [signedIn, catalog]);
+  }, [signedIn, catalog, session]);
 
   const paneModels = useMemo(
     () => panes.map((pane) => catalog?.find((m) => modelKey(m) === pane.key)),
@@ -543,7 +657,16 @@ export default function App() {
   }, [signedIn, running]);
 
   if (!signedIn) {
-    return <SignInPage onSignIn={() => setSignedIn(true)} />;
+    return (
+      <SignInPage
+        providers={session?.providers ?? null}
+        error={authError ?? sessionError}
+        onUseEnvKeys={() => {
+          localStorage.setItem(ENV_KEYS_FLAG, '1');
+          setUseEnvKeys(true);
+        }}
+      />
+    );
   }
 
   function stopPane(index: number) {
@@ -728,7 +851,7 @@ export default function App() {
             <Icon name="download" size={16} /> Export
           </button>
           <button className="icon-button"><Icon name="settings" /></button>
-          <span className="avatar">AK</span>
+          <AccountMenu providers={providerStatus} onChanged={providersChanged} onSignOut={signedOut} />
         </div>
       </nav>
 

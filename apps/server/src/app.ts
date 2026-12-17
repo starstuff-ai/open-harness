@@ -13,6 +13,10 @@ import {
   type TraceRef,
 } from '@openharness/core';
 import type { TraceStore } from './storage/traces';
+import { caseFromRun, createProviderJudge, evaluate, metricDefinitions, type Judge } from './metrics';
+import { parseEvaluateBody } from './metrics/request';
+import { sha256 } from './auth/crypto';
+import { createAuth, type AuthOptions } from './auth/routes';
 
 const MODEL_CACHE_MS = 60 * 60 * 1000;
 const PROVIDER_IDS: ProviderId[] = ['openrouter', 'huggingface'];
@@ -22,13 +26,17 @@ const ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 const MAX_PANES = 10;
 
 export type AppOptions = {
-  /** Returns the key for a provider, or undefined when it isn't configured. */
+  /** The .env key for a provider, or undefined. Used when the session has no signed-in account for it. */
   getKey: (provider: ProviderId) => string | undefined;
   providers?: Record<ProviderId, ProviderAdapter>;
   /** Where runs are recorded. Without it, chats work but aren't saved. */
   traces?: TraceStore;
+  /** Sign-in with OpenRouter and Hugging Face. Without it, only .env keys are used. */
+  auth?: AuthOptions;
   now?: () => number;
 };
+
+const notConfigured = (label: string) => `${label} is not connected. Sign in with ${label}, or add its key to .env.`;
 
 type ChatBody = {
   provider: ProviderId;
@@ -102,9 +110,12 @@ function parseChatBody(body: unknown): ChatBody | string {
   };
 }
 
-export function createApp({ getKey, providers = defaultProviders, traces, now = Date.now }: AppOptions) {
+export function createApp({ getKey, providers = defaultProviders, traces, auth: authOptions, now = Date.now }: AppOptions) {
   const app = new Hono();
-  const modelCache = new Map<ProviderId, { key: string; at: number; models: ModelInfo[] }>();
+  // Keyed by provider and a hash of the key, so each account sees the catalog its own key returns.
+  const modelCache = new Map<string, { at: number; models: ModelInfo[] }>();
+  const labels = Object.fromEntries(PROVIDER_IDS.map((id) => [id, providers[id].label])) as Record<ProviderId, string>;
+  const auth = createAuth(authOptions, { providerIds: PROVIDER_IDS, labels, getEnvKey: getKey, now });
 
   // Local only. The Host check blocks DNS-rebinding; the Origin check blocks
   // other websites (and other machines on the network) from spending the keys.
@@ -117,23 +128,23 @@ export function createApp({ getKey, providers = defaultProviders, traces, now = 
     await next();
   });
 
-  app.get('/api/providers', (c) =>
-    c.json(
-      PROVIDER_IDS.map((id) => ({ id, label: providers[id].label, configured: Boolean(getKey(id)) })),
-    ),
-  );
+  auth.mount(app);
+
+  app.get('/api/providers', async (c) => c.json(await auth.providerSessions(c)));
 
   app.get('/api/models', async (c) => {
     const provider = c.req.query('provider');
     if (!isProviderId(provider)) return c.json({ error: `provider must be one of: ${PROVIDER_IDS.join(', ')}.` }, 400);
-    const apiKey = getKey(provider);
-    if (!apiKey) return c.json({ error: `${providers[provider].label} is not configured. Add its key to .env.` }, 400);
+    const apiKey = (await auth.keyFor(c, provider))?.key;
+    if (!apiKey) return c.json({ error: notConfigured(providers[provider].label) }, 400);
 
-    const cached = modelCache.get(provider);
-    if (cached && cached.key === apiKey && now() - cached.at < MODEL_CACHE_MS) return c.json(cached.models);
+    const cacheKey = `${provider}:${sha256(apiKey)}`;
+    const cached = modelCache.get(cacheKey);
+    if (cached && now() - cached.at < MODEL_CACHE_MS) return c.json(cached.models);
     try {
       const models = await providers[provider].listModels({ apiKey });
-      modelCache.set(provider, { key: apiKey, at: now(), models });
+      for (const [k, v] of modelCache) if (now() - v.at >= MODEL_CACHE_MS) modelCache.delete(k);
+      modelCache.set(cacheKey, { at: now(), models });
       return c.json(models);
     } catch (error) {
       // listModels already throws safe messages; redact again in case of anything unexpected.
@@ -147,8 +158,8 @@ export function createApp({ getKey, providers = defaultProviders, traces, now = 
     }
     const parsed = parseChatBody(await c.req.json().catch(() => null));
     if (typeof parsed === 'string') return c.json({ error: parsed }, 400);
-    const apiKey = getKey(parsed.provider);
-    if (!apiKey) return c.json({ error: `${providers[parsed.provider].label} is not configured. Add its key to .env.` }, 400);
+    const apiKey = (await auth.keyFor(c, parsed.provider))?.key;
+    if (!apiKey) return c.json({ error: notConfigured(providers[parsed.provider].label) }, 400);
 
     const request: StreamRequest = {
       model: parsed.model,
@@ -269,6 +280,52 @@ export function createApp({ getKey, providers = defaultProviders, traces, now = 
   app.delete('/api/chats/:id', (c) => {
     const deleted = traces?.deleteChat(c.req.param('id')) ?? false;
     return deleted ? c.body(null, 204) : c.json({ error: 'Chat not found.' }, 404);
+  });
+
+  // ---- Evaluation metrics ----
+
+  app.get('/api/metrics', (c) => c.json(metricDefinitions()));
+
+  app.post('/api/metrics/evaluate', async (c) => {
+    if (!c.req.header('content-type')?.includes('application/json')) {
+      return c.json({ error: 'Content-Type must be application/json.' }, 415);
+    }
+    const parsed = parseEvaluateBody(await c.req.json().catch(() => null), PROVIDER_IDS);
+    if (typeof parsed === 'string') return c.json({ error: parsed }, 400);
+    if (!traces) return c.json({ error: 'Trace storage is off, so there are no runs to evaluate.' }, 404);
+
+    const runs = parsed.runIds.map((id) => traces.getRun(id));
+    const missingIndex = runs.findIndex((r) => !r);
+    if (missingIndex !== -1) return c.json({ error: `Run not found: ${parsed.runIds[missingIndex]}` }, 404);
+    const unfinished = runs.find((r) => r!.status !== 'done');
+    if (unfinished) return c.json({ error: `Run ${unfinished.id} is ${unfinished.status}; only finished runs can be evaluated.` }, 409);
+
+    let judge: Judge | undefined;
+    if (parsed.judge) {
+      const apiKey = (await auth.keyFor(c, parsed.judge.provider))?.key;
+      const adapter = providers[parsed.judge.provider];
+      if (!apiKey) return c.json({ error: `${notConfigured(adapter.label)} It can't be the judge until then.` }, 400);
+      judge = createProviderJudge(adapter, apiKey, parsed.judge.model);
+    }
+
+    const signal = c.req.raw.signal;
+    const results = await Promise.all(
+      runs.map(async (run) => ({
+        runId: run!.id,
+        provider: run!.provider,
+        model: run!.model,
+        metrics: await evaluate(
+          caseFromRun(run!, {
+            reference: parsed.reference,
+            contexts: parsed.contexts,
+            expectedToolCalls: parsed.expectedToolCalls,
+          }),
+          parsed.metrics,
+          { judge, signal },
+        ),
+      })),
+    );
+    return c.json({ judge: parsed.judge ?? null, results });
   });
 
   return app;

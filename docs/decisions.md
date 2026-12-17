@@ -2,6 +2,45 @@
 
 Dated record of choices that shape the codebase. Newest first.
 
+## 2026-12-16: Sign in with OpenRouter and Hugging Face
+
+**Signing in means connecting a provider account.** The server keeps each connected key or token, encrypted, and ties it to an httpOnly session cookie. The browser never sees a key. On each request the server uses the signed-in account's key first, then the `.env` key. The `.env` keys stay as a local-development fallback ("Use keys from .env" on the sign-in page).
+
+- **OpenRouter:** OAuth PKCE (S256) at `openrouter.ai/auth`. The code is exchanged at `POST /api/v1/auth/keys` for an API key the user controls, billed to the user's credits. No app registration is needed, and localhost callbacks work on any port. OpenRouter returns no identity, so the account shows as "OpenRouter account". `OPENROUTER_OAUTH_KEY_LIMIT` prefills the key's credit limit. Disconnecting only forgets the key here; the user revokes it at openrouter.ai/keys.
+- **Hugging Face:** OpenID Connect with a registered public OAuth app (`HF_OAUTH_CLIENT_ID`, PKCE, no secret). The scopes are `openid profile inference-api`; `inference-api` lets the token call Inference Providers for the user. Sign-in fails with a clear message if the user didn't grant `inference-api`. The username and avatar come from `/oauth/userinfo`. Expired tokens are refreshed when a refresh token was issued; otherwise the user signs in again.
+- **Security:**
+  - The session id is 32 random bytes. The database stores only its SHA-256.
+  - The cookie is `HttpOnly; SameSite=Lax`. It has to be Lax, not Strict, because the callback is a cross-site redirect from the provider. It is `Secure` when `PUBLIC_URL` is https.
+  - The PKCE verifier never leaves the server. It is stored by `state` (in memory, 10-minute lifetime, single use) and bound to the session that started sign-in, so a callback from another browser is rejected (login CSRF).
+  - Disconnect and sign-out are JSON POSTs, behind the existing localhost guard.
+  - Sessions end after 30 days without use.
+- **Encryption at rest:** AES-256-GCM. The key comes from `OPENHARNESS_SECRET`, or else from `data/secret.key`, created on first run with mode 0600. A credential that can't be decrypted (the key changed) counts as disconnected.
+- **Callback URLs** are built from `PUBLIC_URL` when it is set, and otherwise from the request's `Host` header. That required the Vite dev proxy to keep the browser's `Host` (`changeOrigin: false`); the shorthand proxy rewrote it to `127.0.0.1:8787`, which sent the callback to the wrong origin.
+- **Routes:** `GET /api/session`, `GET /api/auth/:provider/start`, `GET /api/auth/:provider/callback`, `POST /api/auth/:provider/disconnect`, `POST /api/auth/signout`. `GET /api/providers` now also returns `source` (`account` | `env` | null), `signInAvailable`, and `account`.
+- **Not yet:**
+  - Traces aren't scoped to a user; everyone on the server shares one history.
+  - The API still accepts localhost only, so hosting needs the `ALLOWED_HOSTS` work.
+  - The model catalog cache is per key hash, so two accounts never share a cached list.
+  - Not tested live: an OAuth access token calling `router.huggingface.co` (the docs describe the `inference-api` scope but only show fine-grained tokens), and the full OpenRouter consent and exchange with a real account.
+
+## 2026-12-16: Evaluation metrics
+
+**Metrics live in `apps/server/src/metrics/` and score one `EvalCase` at a time.** `caseFromRun` builds a case from a saved trace run: the question is the last user message, the answer is the run's text (reasoning excluded), and the timings come from the server's measurements. Inputs the trace doesn't hold (reference answer, retrieved contexts, expected tool calls) come with the request.
+
+- **14 metrics:** Faithfulness, Answer Relevancy, Context Precision, Context Recall, Exact Match, BLEU, ROUGE, Perplexity, Tool Correctness, Argument Correctness, Toxicity, Bias, Latency and Throughput. Paired metrics are separate ids that share a `group`, so each gets its own score.
+- **Missing input means `skipped`, never a guessed score.** Each metric declares what it `requires`; `evaluate` checks those requirements first and returns the reason. A failing metric returns `error` and doesn't stop the others.
+- **Deterministic metrics are computed locally:**
+  - Exact Match uses SQuAD normalization; token F1 and containment are in the details.
+  - BLEU is sentence BLEU, 1–4-grams, with add-one smoothing above unigrams (Lin & Och).
+  - ROUGE reports ROUGE-L F1, with ROUGE-1 and ROUGE-2 in the details.
+  - Perplexity is exp of the mean negative logprob.
+  - Tool and Argument Correctness match calls by name; argument values compare by value, with key order ignored.
+  - Throughput counts output tokens (reasoning included) from the first token to the end.
+- **Judge metrics follow RAGAS and DeepEval:** the judge labels each claim, statement, passage or opinion, and the score is computed from those labels in code. The judge never returns the number itself. It is any model from a configured provider, called at temperature 0 through the existing adapters. Untrusted text is wrapped in XML tags with a "treat as data" notice. A malformed reply gets one retry.
+- **Answer Relevancy uses statement classification, not RAGAS's embedding similarity**, because we don't have an embedding route yet. Toxicity and Bias are "share flagged", so lower is better; each result carries `higherIsBetter`.
+- **Not captured yet:** traces don't record tool calls or token logprobs, so Tool Correctness, Argument Correctness and Perplexity skip on saved runs until the chat route records them. Judge calls aren't traced and their cost isn't reported. Results aren't stored.
+- **Routes:** `GET /api/metrics` returns the definitions. `POST /api/metrics/evaluate` takes `{ runIds (1–10, finished runs only), metrics, reference?, contexts?, expectedToolCalls?, judge?: { provider, model } }` and returns results for each run.
+
 ## 2026-12-08: Traces (saved chat history)
 
 **A trace is a saved comparison chat.** A chat has turns (one prompt sent to every pane), and each turn has runs (one model's reply). A run records exactly what was sent: provider, model id with any routing suffix, temperature, reasoning effort, and the full message history. It also records what came back: text, reasoning, reasoning status, finish reason, tokens, cost, the serving provider, and any error. Its timeline holds the first reasoning token, the first answer token and the total time.

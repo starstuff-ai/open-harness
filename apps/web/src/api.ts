@@ -13,7 +13,22 @@ import type {
 
 export type { ModelInfo, ProviderId, StreamEvent, TraceChat, TraceChatSummary, TraceRun };
 
-export type ProviderStatus = { id: ProviderId; label: string; configured: boolean };
+export type ProviderStatus = {
+  id: ProviderId;
+  label: string;
+  /** A key is available: from the signed-in account, or from .env. */
+  configured: boolean;
+  source: 'account' | 'env' | null;
+  /** The server is set up for signing in with this provider. */
+  signInAvailable: boolean;
+  account?: { id?: string; name?: string; avatarUrl?: string };
+};
+
+export type SessionInfo = {
+  /** At least one provider account is connected. */
+  signedIn: boolean;
+  providers: ProviderStatus[];
+};
 
 async function errorFrom(res: Response): Promise<Error> {
   const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -28,6 +43,43 @@ export async function fetchProviders(): Promise<ProviderStatus[]> {
   const res = await fetch('/api/providers');
   if (!res.ok) throw await errorFrom(res);
   return res.json();
+}
+
+// ---- Sign-in ----
+
+export async function fetchSession(): Promise<SessionInfo> {
+  const res = await fetch('/api/session');
+  if (!res.ok) throw await errorFrom(res);
+  return res.json();
+}
+
+/** Starts sign-in: a full-page navigation, because the provider redirects back to the server. */
+export function startSignIn(provider: ProviderId): void {
+  window.location.assign(`/api/auth/${provider}/start`);
+}
+
+const postJson = (path: string) =>
+  fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+
+/** Forgets the provider's key for this session. An OpenRouter key also stays valid until revoked at openrouter.ai/keys. */
+export async function disconnectProvider(provider: ProviderId): Promise<void> {
+  const res = await postJson(`/api/auth/${provider}/disconnect`);
+  if (!res.ok) throw await errorFrom(res);
+}
+
+export async function signOut(): Promise<void> {
+  const res = await postJson('/api/auth/signout');
+  if (!res.ok) throw await errorFrom(res);
+}
+
+/** Reads and clears `?auth_error=` that the server adds when sign-in fails. */
+export function takeAuthError(): string | null {
+  const url = new URL(window.location.href);
+  const error = url.searchParams.get('auth_error');
+  if (error === null) return null;
+  url.searchParams.delete('auth_error');
+  window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+  return error;
 }
 
 export async function fetchModels(provider: ProviderId): Promise<ModelInfo[]> {
