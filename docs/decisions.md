@@ -2,6 +2,11 @@
 
 Dated record of choices that shape the codebase. Newest first.
 
+## 2026-12-17: Version 1.0.0 for the public release
+
+- All four `package.json` files share one version, now 1.0.0. That includes the root, which had none before. The workspace packages are private and not published to npm, so the version only labels the release.
+- The README no longer has the architecture, metrics API and Hugging Face setup sections. It covers what OpenHarness does, how to run it, and what's next. The details are in `.env.example` and this file.
+
 ## 2026-12-17: Which models the chat lists and picks by default
 
 **Bug:** the second default pane opened on `google/lyria-4`. Its output modalities are `["text", "audio"]` and its token prices are 0, so it passed the "outputs text" check and looked free. It refuses any request that doesn't ask for audio (HTTP 400).

@@ -1,6 +1,7 @@
 {
   "name": "openharness",
   "private": true,
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "pnpm --parallel --filter @openharness/web --filter @openharness/server dev",
